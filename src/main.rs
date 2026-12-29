@@ -10,19 +10,19 @@ use clap::{Command, Arg};
 use serde_bencode::de;
 use serde_bytes::ByteBuf;
 use sha1::{Digest};
-use std::convert::TryInto;
+use std::convert::TryFrom;
 use std::fs;
 use std::fs::File;
 use std::io::prelude::*;
 use std::io::SeekFrom;
-use std::io::Error;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::str;
 
 
 use log::{debug, error, info, trace};
 use log::LevelFilter;
-use log4rs::append::console::ConsoleAppender;
+use log4rs::append::console::{ConsoleAppender, Target};
 use log4rs::config::{Appender, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use log4rs::Handle;
@@ -109,8 +109,14 @@ struct Torrent {
     created_by: Option<String>,
 }
 
-fn main() {
-
+fn main() -> io::Result<()> {
+    let types = [
+        FileStatus::NotFound,
+        FileStatus::Bad,
+        FileStatus::Ok,
+        FileStatus::Unverified,
+    ]
+    .map(FileStatus::as_str);
     let matches = Command::new("torrent-verify")
         .arg(
             Arg::new("file")
@@ -127,16 +133,19 @@ fn main() {
                 .action(clap::ArgAction::SetTrue)
         )
         .arg(
-            Arg::new("list_type")
+            Arg::new("list")
                 .long("list")
-                .help("list files of type")
-                .value_parser(["notfound", "bad", "ok", "unverified"])
+                .conflicts_with("list0")
+                .help("List matching files, one per line")
+                .value_name("TYPE")
+                .value_parser(types),
         )
         .arg(
-            Arg::new("list_type")
+            Arg::new("list0")
                 .long("list0")
-                .help("list files of type, separated by nulls (ideal for xargs)")
-                .value_parser(["notfound", "bad", "ok", "unverified"])
+                .help("List matching files separated by nulls (for xargs -0)")
+                .value_name("TYPE")
+                .value_parser(types),
         )
         .get_matches();
 
@@ -146,24 +155,45 @@ fn main() {
         });
 
         let quiet_mode = matches.get_flag("quiet");
-        bootstrap_logger(quiet_mode);
+        let list = matches
+            .get_one::<String>("list")
+            .map(|kind| (kind.as_str(), '\n'))
+            .or_else(|| {
+                matches
+                    .get_one::<String>("list0")
+                    .map(|kind| (kind.as_str(), '\0'))
+            });
+        bootstrap_logger(quiet_mode, list.is_some());
         info!("Quiet mode is set to {:?}", quiet_mode);
 
         info!("{}", format!("Checking torrent {:?}", torrent_file));
         let mut buffer = Vec::new();
         match file.read_to_end(&mut buffer) {
             Ok(_) => match de::from_bytes::<Torrent>(&buffer) {
-                Ok(t) => verify_torrent(&t),
+                Ok(t) => verify_torrent(&t, list)?,
                 Err(e) => error!("ERROR: {:?}", e),
             },
             Err(e) => error!("ERROR: {:?}", e),
         }
     }
+    Ok(())
 }
 
-fn verify_torrent(torrent: &Torrent) {
+fn verify_torrent(torrent: &Torrent, list: Option<(&str, char)>) -> io::Result<()> {
     let file_list = get_file_list(torrent);
     let piece_size = get_piece_size(torrent);
+    let size = file_list
+        .iter()
+        .try_fold(0u64, |size, file| size.checked_add(file.size))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Invalid torrent size"))?;
+    if piece_size == 0
+        || size.div_ceil(piece_size).checked_mul(20) != Some(torrent.info.pieces.len() as u64)
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Piece count does not match torrent size",
+        ));
+    }
     let piece_hashes = get_piece_hashes(torrent);
 
     debug!(
@@ -172,47 +202,26 @@ fn verify_torrent(torrent: &Torrent) {
         piece_size,
         piece_hashes.len()
     );
-    let pieces = calculate_hashes(&file_list, piece_size, &piece_hashes);
-
-    check_files(&file_list, &pieces, &piece_hashes, piece_size);
-}
-
-fn check_files(
-    file_list: &[TorrentDataFile],
-    pieces: &[String],
-    piece_hashes: &[String],
-    piece_size: u64,
-) {
-    assert!(piece_size > 0);
-    if piece_hashes.len() == pieces.len() {
-        let mut total_bytes = 0;
-        let mut matched;
-        let mut valid = 0;
-        let mut invalid = 0;
-        for file in file_list {
-            matched = true;
-            let start_piece = total_bytes / piece_size;
-            let mut end_piece = (total_bytes + file.size as u64) / piece_size;
-            if (total_bytes + file.size as u64) % piece_size > 0 {
-                end_piece += 1;
-            }
-            total_bytes += file.size as u64;
-            for i in start_piece..end_piece {
-                let index: usize = i.try_into().unwrap();
-                if piece_hashes.get(index) != pieces.get(index) {
-                    matched = false;
-                }
-            }
-            if matched {
-                info!("{}", format!("{:?}", file.path));
-                valid += 1;
-            } else {
-                println!("{:?} is not valid", file.path);
-                invalid += 1;
-            }
+    let statuses = check_files(&file_list, piece_size, &piece_hashes);
+    let mut valid = 0;
+    let mut output = io::stdout();
+    for (file, status) in file_list.iter().zip(statuses) {
+        if status == FileStatus::Ok {
+            valid += 1;
         }
-        info!("{} ok, {} not ok", valid, invalid);
+        if let Some((kind, separator)) = list {
+            if status.as_str() == kind {
+                write!(output, "{}{}", file.path.display(), separator)?;
+            }
+        } else if status == FileStatus::Ok {
+            info!("{:?}", file.path);
+        } else {
+            println!("{:?} is not valid", file.path);
+        }
     }
+    output.flush()?;
+    info!("{} ok, {} not ok", valid, file_list.len() - valid);
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -281,189 +290,121 @@ fn get_piece_hashes(torrent: &Torrent) -> Vec<String> {
     hashes
 }
 
-fn calculate_hashes(
-    file_list: &[TorrentDataFile],
-    piece_size: u64,
-    pieces: &[String],
-) -> Vec<String> {
-    let mut piece_hashes = Vec::new();
-    if !file_list.is_empty() {
-        let mut buffer = Vec::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileStatus {
+    Ok,
+    Bad,
+    NotFound,
+    Unverified,
+}
 
-        let mut total_bytes_read: u64 = 0;
-        for file in file_list {
-            let start_piece: usize = (total_bytes_read / piece_size).try_into().unwrap();
-            let pieces_result = read_file(
-                &mut buffer,
-                file,
-                piece_size,
-                &pieces[start_piece..pieces.len()],
-            )
-            ;
-            if let Ok(mut pieces_for_file) = pieces_result {
-
-                total_bytes_read += file.size;
-                debug!(
-                    "Read {} pieces, buffer length is {} bytes",
-                    pieces_for_file.len(),
-                    buffer.len()
-                );
-                piece_hashes.append(&mut pieces_for_file);
-                let total_pieces: usize = (total_bytes_read / piece_size).try_into().unwrap();
-                debug!("Total bytes read: {}, file size: {}", total_bytes_read, file.size);
-                if total_pieces > piece_hashes.len() {
-                    trace!(
-                        "Should have read {} pieces by now - have actually read {}.",
-                        total_pieces,
-                        piece_hashes.len()
-                    );
-                    for _i in 0..total_pieces - piece_hashes.len() {
-                        piece_hashes.push("".to_string());
-                    }
-                    let expected_buffer_size = total_bytes_read % piece_size;
-                    assert!(expected_buffer_size < piece_size);
-                    if buffer.len() as u64 != expected_buffer_size {
-                        buffer.clear();
-                        trace!("Should have {} bytes in the buffer, actually have {} bytes", expected_buffer_size, buffer.len());
-                        let mut buffer_pad = vec![0; expected_buffer_size.try_into().unwrap()];
-                        buffer.append(&mut buffer_pad);
-                    }
-                }
-            }
-            else {
-
-            };
-        }
-
-        if !buffer.is_empty() || pieces.len() - piece_hashes.len() == 1 {
-            trace!("Buffer length is {} bytes", buffer.len());
-            piece_hashes.push(hash_bytes(&buffer));
+impl FileStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Bad => "bad",
+            Self::NotFound => "notfound",
+            Self::Unverified => "unverified",
         }
     }
+}
 
-    piece_hashes
+fn check_files(files: &[TorrentDataFile], piece_size: u64, hashes: &[String]) -> Vec<FileStatus> {
+    let mut statuses = Vec::with_capacity(files.len());
+    // A piece can span several files. None means we couldn't read all of it.
+    let mut pieces = vec![None; hashes.len()];
+    let mut buffer = Vec::new();
+    let mut offset = 0;
+    for file in files {
+        let status = match read_file(file, offset, piece_size, &mut buffer, hashes, &mut pieces) {
+            Ok(status) => status,
+            Err(e) if e.kind() == ErrorKind::NotFound => FileStatus::NotFound,
+            Err(e) => {
+                debug!("Couldn't read {:?}: {}", file.path, e);
+                FileStatus::Unverified
+            }
+        };
+        if status != FileStatus::Ok && file.size > 0 {
+            buffer.clear();
+        }
+        statuses.push(status);
+        offset += file.size;
+    }
+    if !buffer.is_empty() {
+        let index = usize::try_from(offset / piece_size).unwrap();
+        pieces[index] = Some(hash_bytes(&buffer) == hashes[index]);
+    }
+
+    // Only now do we know the result of each file's last (possibly shared) piece.
+    offset = 0;
+    for (file, status) in files.iter().zip(&mut statuses) {
+        let start = usize::try_from(offset / piece_size).unwrap();
+        offset += file.size;
+        if *status != FileStatus::Ok || file.size == 0 {
+            continue;
+        }
+        let end = usize::try_from(offset.div_ceil(piece_size)).unwrap();
+        let covered = &pieces[start..end];
+        if covered.contains(&Some(false)) {
+            *status = FileStatus::Bad;
+        } else if covered.contains(&None) {
+            *status = FileStatus::Unverified;
+        }
+    }
+    statuses
 }
 
 fn read_file(
-    buffer: &mut Vec<u8>,
     file: &TorrentDataFile,
+    start: u64,
     piece_size: u64,
-    pieces: &[String],
-) -> Result<Vec<String>, Error> {
-    let mut piece_hashes = Vec::new();
-
-    let mut num_pieces: usize = ((buffer.len() as u64 + file.size) / piece_size)
-        .try_into()
-        .unwrap();
-    if (buffer.len() as u64 + file.size) % piece_size > 0 {
-        num_pieces += 1;
+    buffer: &mut Vec<u8>,
+    hashes: &[String],
+    pieces: &mut [Option<bool>],
+) -> io::Result<FileStatus> {
+    let metadata = fs::metadata(&file.path)?;
+    if !metadata.is_file() || metadata.len() != file.size {
+        debug!(
+            "Expected file size {} - actual file size {}",
+            file.size,
+            metadata.len()
+        );
+        return Ok(FileStatus::Bad);
     }
 
-    let mut file_size = 0;
-    if let Ok(metadata) = fs::metadata(&file.path) {
-        file_size = metadata.len();
-    };
-    let mut total_bytes_read = 0;
+    let mut input = File::open(&file.path)?;
+    let end = start + file.size;
+    let mut pos = start;
+    let offset = start % piece_size;
+    if buffer.is_empty() && offset != 0 {
+        // An earlier file was unavailable. Resume at the next piece boundary.
+        pos += (piece_size - offset).min(file.size);
+        input.seek(SeekFrom::Start(pos - start))?;
+    }
+    while pos < end {
+        let piece = pos / piece_size;
+        let used = buffer.len();
+        let count = (piece_size - used as u64).min(end - pos);
+        buffer.resize(used + usize::try_from(count).unwrap(), 0);
+        input.read_exact(&mut buffer[used..])?;
+        pos += count;
 
-    let piece_offset_from_file_start = if buffer.is_empty() { 0 } else { piece_size - buffer.len() as u64 };
-
-    debug!("file: {:?}, size {}", &file.path, file.size);
-    trace!("has {} pieces", num_pieces);
-    trace!("entering read_file with buffer size {} bytes", buffer.len());
-    if file_size == file.size as u64 {
-        let mut start_file = File::open(&file.path).unwrap();
-        let mut file_invalid = false;
-        let mut i = 0;
-        while !file_invalid && i < num_pieces {
-            if i > 0 {
-                assert!(buffer.is_empty());
-            }
-            //println!("Piece {} of file", i);
-            let mut to_read = piece_size;
-            let mut read_bytes = Vec::new();
-            if !buffer.is_empty() {
-                if buffer.len() as u64 > piece_size {
-                    //println!("Buffer has {} bytes, this is bigger than the piece size of {} bytes (by {} bytes). This is broken somewhere.", buffer.len(), piece_size, buffer.len() as u64 - piece_size);
-                }
-                assert!(buffer.len() as u64 <= piece_size);
-                read_bytes.append(buffer);
-                to_read -= read_bytes.len() as u64;
-            }
-            // if there aren't enough bytes left in the file
-            if file.size < to_read + total_bytes_read {
-                //println!("Was going to read {} bytes but there are {} bytes remaining of the file", to_read, file.size - total_bytes_read);
-                to_read = file.size - total_bytes_read;
-            }
-            //println!("Have read {} bytes already, need to read {} bytes to complete the piece", read_bytes.len(), to_read);
-
-            let mut read_buffer = read_bytes_from_file(&mut start_file, to_read.try_into().unwrap()).unwrap();
-            let bytes_read = read_buffer.len();
-            total_bytes_read += bytes_read as u64;
-            assert_eq!(bytes_read as u64, to_read);
-            assert!((read_bytes.len() + bytes_read) as u64 <= piece_size);
-            if (read_bytes.len() + bytes_read) as u64 == piece_size {
-                read_bytes.append(&mut read_buffer);
-                let digest = hash_bytes(&read_bytes);
-                if i == 0 {
-                    if digest != pieces[i] {
-                        debug!("Expected: {}, actual: {}", pieces[i], digest);
-                        file_invalid = true;
-                    }
-                    piece_hashes.push(digest);
-                } else {
-                    piece_hashes.push(digest);
-                }
-                buffer.clear();
-            } else if bytes_read > 0 {
-                buffer.clear();
-                buffer.append(&mut read_bytes);
-                read_buffer.truncate(bytes_read + 1);
-                buffer.append(&mut read_buffer);
-            }
-            i += 1;
-        }
-
-        if file_invalid {
-            let pieces_to_fill = (piece_offset_from_file_start + ((num_pieces - 2) as u64 * piece_size)) / piece_size;
-
-            trace!("File is invalid, have read {} bytes", total_bytes_read);
-            let skip_to_bytes =
-                total_bytes_read as u64 + (pieces_to_fill * piece_size) as u64;
-            trace!(
-                "Have read {} bytes including, there are {} pieces outstanding",
-                total_bytes_read, pieces_to_fill
-            );
-            assert!(skip_to_bytes > 0);
-            assert!(skip_to_bytes < file.size as u64);
-
-            debug!("Seeking to {} bytes from the start of the file.", skip_to_bytes);
-            start_file.seek(SeekFrom::Start(skip_to_bytes)).unwrap();
-
-            let to_read = file.size - skip_to_bytes;
-            let mut read_buffer= read_bytes_from_file(&mut start_file, to_read.try_into().unwrap()).unwrap();
+        if buffer.len() as u64 == piece_size {
+            let index = usize::try_from(piece).unwrap();
+            let matches = hash_bytes(buffer) == hashes[index];
+            pieces[index] = Some(matches);
             buffer.clear();
-            buffer.append(&mut read_buffer);
-            assert_eq!(buffer.len() as u64, to_read);
-        } else {
-            assert_eq!(total_bytes_read as u64, file_size);
+            if !matches && piece == start / piece_size {
+                // Skip whole pieces after a bad first piece, but keep the tail
+                // so the next file can still be checked.
+                pos = end - end % piece_size;
+                if pos < end {
+                    input.seek(SeekFrom::Start(pos - start))?;
+                }
+            }
         }
-    } else {
-        debug!("Expected file size {} - actual file size {}", file.size, file_size);
-        buffer.clear();
     }
-    trace!("Leaving read_file with {} bytes in the buffer", buffer.len());
-    Ok(piece_hashes)
-}
-
-fn read_bytes_from_file(file: &mut File, bytes_to_read: usize) -> Result<Vec<u8>, Error> {
-    let mut read_buffer = vec![0; bytes_to_read];
-    let read_result = file.read(&mut read_buffer);
-    if read_result.is_ok() {
-        Ok(read_buffer)
-    }
-    else {
-        Err(read_result.err().unwrap())
-    }
+    Ok(FileStatus::Ok)
 }
 
 fn hash_bytes(bytes: &[u8]) -> String {
@@ -483,7 +424,7 @@ fn hash_bytes(bytes: &[u8]) -> String {
     owned_string
 }
 
-fn bootstrap_logger(quiet_mode: bool) -> Handle {
+fn bootstrap_logger(quiet_mode: bool, list_mode: bool) -> Handle {
 
     let level = if quiet_mode {
         LevelFilter::Off
@@ -491,13 +432,18 @@ fn bootstrap_logger(quiet_mode: bool) -> Handle {
     else {
         LevelFilter::Info
     };
-    let stdout = ConsoleAppender::builder()
+    let console = ConsoleAppender::builder()
+        .target(if list_mode {
+            Target::Stderr
+        } else {
+            Target::Stdout
+        })
         .encoder(Box::new(PatternEncoder::new(
             "[{d(%Y-%m-%d %H:%M:%S)}][{h({l})}] {m}{n}",
         )))
         .build();
 
-    let stdout_appender = Appender::builder().build("stdout", Box::new(stdout));
+    let stdout_appender = Appender::builder().build("stdout", Box::new(console));
     let config = log4rs::config::Config::builder()
         .appender(stdout_appender)
         .logger(
